@@ -3,6 +3,7 @@ package com.aemake.brontoplayer.playback
 import android.app.PendingIntent
 import android.content.Intent
 import android.os.Bundle
+import android.util.Log
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -128,11 +129,14 @@ class PlaybackService : MediaSessionService() {
                 forwardMs = it.forwardSeconds * 1000L
             }
         }
-        // Periodic progress persistence.
+        // Periodic progress persistence. Only while actually playing: the position is unchanged
+        // while paused (and was already saved on pause), so skipping those ticks avoids redundant
+        // fsync churn without widening the power-loss window. A short interval keeps at most a few
+        // seconds of listening at risk if the battery dies mid-playback.
         scope.launch {
             while (isActive) {
                 delay(PROGRESS_SAVE_INTERVAL_MS)
-                persistProgress()
+                if (player.isPlaying) persistProgress()
             }
         }
         publishSkipSilence()
@@ -192,6 +196,20 @@ class PlaybackService : MediaSessionService() {
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             if (!isPlaying) persistProgress()
+        }
+
+        override fun onPositionDiscontinuity(
+            oldPosition: Player.PositionInfo,
+            newPosition: Player.PositionInfo,
+            reason: Int,
+        ) {
+            // Persist a manual jump immediately rather than waiting up to PROGRESS_SAVE_INTERVAL_MS,
+            // so a seek followed by a power loss doesn't send the listener back to the old spot.
+            if (reason == Player.DISCONTINUITY_REASON_SEEK ||
+                reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT
+            ) {
+                persistProgress()
+            }
         }
     }
 
@@ -352,7 +370,12 @@ class PlaybackService : MediaSessionService() {
         if (player.playbackState == Player.STATE_IDLE || player.mediaItemCount == 0) return
         val pos = player.currentPosition.coerceAtLeast(0L)
         val chapterIndex = chapterIndexFor(pos)
-        scope.launch(Dispatchers.IO) { library.saveProgress(id, pos, chapterIndex) }
+        scope.launch(Dispatchers.IO) {
+            // A transient DB write failure must not crash the playback service; the next save
+            // (periodic tick, pause, or seek) will re-persist the position.
+            runCatching { library.saveProgress(id, pos, chapterIndex) }
+                .onFailure { Log.w(TAG, "Failed to persist progress for book $id", it) }
+        }
     }
 
     private fun persistProgressBlocking() {
@@ -364,6 +387,11 @@ class PlaybackService : MediaSessionService() {
     }
 
     private companion object {
-        const val PROGRESS_SAVE_INTERVAL_MS = 10_000L
+        const val TAG = "PlaybackService"
+
+        // How often the position is flushed to disk during active playback. Bounds the worst-case
+        // amount of listening lost to a hard power-off; kept short since each write is a cheap,
+        // durable (synchronous=FULL) single-row update.
+        const val PROGRESS_SAVE_INTERVAL_MS = 5_000L
     }
 }
