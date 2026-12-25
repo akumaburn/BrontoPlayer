@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <data-extraction-rules>
+    <!-- Cover art is left out of cloud backups: a large library would exceed the 25 MB limit, which
+         stops the whole backup. Covers are extracted again when a file is reconnected. -->
     <cloud-backup>
         <include domain="database" path="bronto.db" />
         <include domain="file" path="datastore/" />
-        <include domain="file" path="covers/" />
     </cloud-backup>
     <device-transfer>
         <include domain="database" path="bronto.db" />

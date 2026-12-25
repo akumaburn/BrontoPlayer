@@ -51,6 +51,22 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
+            // Bundle native debug symbols for the transitive .so libs (androidx.graphics.path,
+            // datastore) so Play Console can symbolicate native crash/ANR stack traces. Resolves the
+            // "App Bundle contains native code, and you've not uploaded debug symbols" warning.
+            ndk { debugSymbolLevel = "FULL" }
+        }
+        // A debuggable variant of `release` for on-device debugging of shrinking problems: it keeps
+        // the release application id, keep rules and resource shrinking, but a debugger can attach.
+        // R8 runs in debug mode for debuggable builds, so its output is less optimized than the
+        // shipped one. Falls back to the debug key when no upload key is configured, so that it can
+        // always be installed. Not for Play upload: Google Play rejects debuggable builds.
+        create("releaseDebug") {
+            initWith(getByName("release"))
+            matchingFallbacks += "release"
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
+            isDebuggable = true
+            isJniDebuggable = true
         }
         debug {
             applicationIdSuffix = ".debug"
@@ -66,6 +82,14 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+    }
+
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+        unitTests.all {
+            // Robolectric spends most of its time starting up, so test classes run side by side.
+            it.maxParallelForks = (Runtime.getRuntime().availableProcessors() / 4).coerceIn(1, 4)
+        }
     }
 
     packaging {
@@ -140,4 +164,8 @@ dependencies {
     implementation(libs.billing)
 
     testImplementation(libs.junit)
+    testImplementation(libs.androidx.test.core)
+    testImplementation(libs.coroutines.test)
+    testImplementation(libs.media3.test.utils.robolectric)
+    testImplementation(libs.robolectric)
 }

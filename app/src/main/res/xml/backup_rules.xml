@@ -2,5 +2,4 @@
 <full-backup-content>
     <include domain="database" path="bronto.db" />
     <include domain="file" path="datastore/" />
-    <include domain="file" path="covers/" />
 </full-backup-content>

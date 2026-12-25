@@ -20,6 +20,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -39,7 +40,9 @@ fun ChaptersSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val listState = rememberLazyListState()
 
-    LaunchedEffect(currentIndex, chapters.size) {
+    // Reveals the current chapter once per opening, so a chapter change never moves the list
+    // while the user is browsing it.
+    LaunchedEffect(chapters.isNotEmpty()) {
         if (currentIndex in chapters.indices) {
             listState.scrollToItem(currentIndex)
         }
@@ -64,11 +67,13 @@ fun ChaptersSheet(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clickable { onSelect(chapter) },
-                    colors = if (selected) {
-                        ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
-                    } else {
-                        ListItemDefaults.colors()
-                    },
+                    colors = ListItemDefaults.colors(
+                        containerColor = if (selected) {
+                            MaterialTheme.colorScheme.secondaryContainer
+                        } else {
+                            Color.Transparent
+                        },
+                    ),
                     leadingContent = {
                         if (selected) {
                             Icon(

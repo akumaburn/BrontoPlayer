@@ -18,8 +18,43 @@ object Mp4Builder {
     enum class OffsetMode { SINGLE_CHUNK_STCO, MULTI_CHUNK_STCO, CO64 }
     enum class MetaStyle { ISO, QUICKTIME }
 
+    /** Version/count encodings of the Nero `chpl` box found in the wild. */
+    enum class ChplLayout {
+        /** Version 1: reserved(4) + u8 count, as written by ffmpeg. */
+        V1_BYTE_COUNT,
+
+        /** Version 1: reserved(1) + u32 count, as written by mp4v2. */
+        V1_INT_COUNT,
+
+        /** Version 0: u8 count directly after the version and flags. */
+        V0_BYTE_COUNT,
+    }
+
+    /**
+     * Structural overrides for tests that need something other than the default container.
+     * Members typed as [ByteArray] are complete boxes (see [box] and [fullBox]).
+     */
+    class Layout(
+        val mvhd: ByteArray? = null,
+        val mvhdAfterTracks: Boolean = false,
+        val audioHandler: String = "soun",
+        val audioMdhd: ByteArray? = null,
+        val audioStbl: ByteArray? = null,
+        val textEdits: ByteArray? = null,
+        val textMdhd: ByteArray? = null,
+        val textMinfBeforeHdlr: Boolean = false,
+        val textStts: ByteArray? = null,
+        val textStsc: ByteArray? = null,
+        val textStsz: ByteArray? = null,
+        val chplLayout: ChplLayout = ChplLayout.V1_BYTE_COUNT,
+        val chplChapters: List<ChapterSpec>? = null,
+        val extraTags: ByteArray = ByteArray(0),
+        val extraMoovBoxes: ByteArray = ByteArray(0),
+        val afterMoov: ByteArray = ByteArray(0),
+    )
+
     private const val TIMESCALE = 1000L
-    private const val AUDIO_TRACK_ID = 1
+    const val AUDIO_TRACK_ID = 1
     private const val TEXT_TRACK_ID = 2
 
     fun build(
@@ -36,6 +71,7 @@ object Mp4Builder {
         album: String? = "Test Album",
         cover: Pair<ByteArray, Int>? = null, // bytes + typeIndicator (13 jpeg / 14 png)
         utf16Titles: Boolean = false,
+        layout: Layout = Layout(),
     ): ByteArray {
         // --- chapter text samples (each: u16 length prefix + encoded title) ---
         val sampleBytes = ArrayList<ByteArray>()
@@ -77,10 +113,11 @@ object Mp4Builder {
             title = title, author = author, narrator = narrator, album = album, cover = cover,
             sampleAbsOffsets = sampleAbsOffsets,
             sampleSizes = sampleSizes,
+            layout = layout,
         )
 
         val mdat = box("mdat", textData)
-        return concat(listOf(ftyp, mdat, moov))
+        return concat(listOf(ftyp, mdat, moov, layout.afterMoov))
     }
 
     // ---- top-level boxes ----
@@ -102,22 +139,25 @@ object Mp4Builder {
         cover: Pair<ByteArray, Int>?,
         sampleAbsOffsets: LongArray,
         sampleSizes: IntArray,
+        layout: Layout,
     ): ByteArray {
         val parts = ArrayList<ByteArray>()
-        parts.add(buildMvhd(durationMs))
-        parts.add(buildAudioTrak(includeTref && includeTextTrack))
+        val mvhd = layout.mvhd ?: mvhd(durationMs)
+        if (!layout.mvhdAfterTracks) parts.add(mvhd)
+        parts.add(buildAudioTrak(includeTref && includeTextTrack, layout))
         if (includeTextTrack) {
-            parts.add(buildTextTrak(chapters, durationMs, offsetMode, sampleAbsOffsets, sampleSizes))
+            parts.add(buildTextTrak(chapters, durationMs, offsetMode, sampleAbsOffsets, sampleSizes, layout))
         }
-        parts.add(buildUdta(title, author, narrator, album, cover, metaStyle, includeChpl, chapters, durationMs))
+        if (layout.mvhdAfterTracks) parts.add(mvhd)
+        val chpl = if (includeChpl) buildChpl(layout.chplChapters ?: chapters, layout.chplLayout) else null
+        parts.add(buildUdta(title, author, narrator, album, cover, metaStyle, chpl, layout.extraTags))
+        parts.add(layout.extraMoovBoxes)
         return box("moov", *parts.toTypedArray())
     }
 
-    private fun buildMvhd(durationMs: Long): ByteArray = fullBox(
-        "mvhd", 0, 0,
-        u32(0), u32(0),          // creation, modification
-        u32(TIMESCALE),          // timescale
-        u32(durationMs),         // duration (in timescale units == ms here)
+    fun mvhd(duration: Long, timescale: Long = TIMESCALE, version: Int = 0): ByteArray = fullBox(
+        "mvhd", version, 0,
+        timeFields(duration, timescale, version),
         u32(0x00010000),         // rate 1.0
         u16(0x0100), u16(0),     // volume 1.0 + reserved
         u32(0), u32(0),          // reserved
@@ -126,7 +166,22 @@ object Mp4Builder {
         u32(0xFFFFFFFF),         // next_track_ID
     )
 
-    private fun buildAudioTrak(withChapRef: Boolean): ByteArray {
+    fun mdhd(duration: Long, timescale: Long = TIMESCALE, version: Int = 0): ByteArray = fullBox(
+        "mdhd", version, 0,
+        timeFields(duration, timescale, version),
+        u16(0x55C4),             // language ('und')
+        u16(0),                  // pre_defined
+    )
+
+    /** creation, modification, timescale, duration; the layout `mvhd` and `mdhd` share. */
+    private fun timeFields(duration: Long, timescale: Long, version: Int): ByteArray =
+        if (version == 1) {
+            concat(listOf(u64(0), u64(0), u32(timescale), u64(duration)))
+        } else {
+            concat(listOf(u32(0), u32(0), u32(timescale), u32(duration)))
+        }
+
+    private fun buildAudioTrak(withChapRef: Boolean, layout: Layout): ByteArray {
         val children = ArrayList<ByteArray>()
         children.add(buildTkhd(AUDIO_TRACK_ID))
         if (withChapRef) {
@@ -135,9 +190,9 @@ object Mp4Builder {
         children.add(
             box(
                 "mdia",
-                buildMdhd(),
-                buildHdlr("soun", "SoundHandler"),
-                box("minf", box("smhd", fullBoxBody(0, 0, u16(0), u16(0))), buildMinimalStbl("mp4a")),
+                layout.audioMdhd ?: mdhd(0),
+                buildHdlr(layout.audioHandler, "SoundHandler"),
+                box("minf", box("smhd", fullBoxBody(0, 0, u16(0), u16(0))), layout.audioStbl ?: buildMinimalStbl()),
             ),
         )
         return box("trak", *children.toTypedArray())
@@ -149,16 +204,18 @@ object Mp4Builder {
         offsetMode: OffsetMode,
         sampleAbsOffsets: LongArray,
         sampleSizes: IntArray,
-    ): ByteArray = box(
-        "trak",
-        buildTkhd(TEXT_TRACK_ID),
-        box(
-            "mdia",
-            buildMdhd(),
-            buildHdlr("text", "ChapterHandler"),
-            box("minf", buildChapterStbl(chapters, durationMs, offsetMode, sampleAbsOffsets, sampleSizes)),
-        ),
-    )
+        layout: Layout,
+    ): ByteArray {
+        val hdlr = buildHdlr("text", "ChapterHandler")
+        val minf = box("minf", buildChapterStbl(chapters, durationMs, offsetMode, sampleAbsOffsets, sampleSizes, layout))
+        val media = if (layout.textMinfBeforeHdlr) minf + hdlr else hdlr + minf
+        return box(
+            "trak",
+            buildTkhd(TEXT_TRACK_ID),
+            layout.textEdits ?: ByteArray(0),
+            box("mdia", layout.textMdhd ?: mdhd(0), media),
+        )
+    }
 
     private fun buildTkhd(trackId: Int): ByteArray = fullBox(
         "tkhd", 0, 0x000007,
@@ -173,15 +230,6 @@ object Mp4Builder {
         u32(0), u32(0),       // width, height
     )
 
-    private fun buildMdhd(): ByteArray = fullBox(
-        "mdhd", 0, 0,
-        u32(0), u32(0),       // creation, modification
-        u32(TIMESCALE),       // timescale
-        u32(0),               // duration
-        u16(0x55C4),          // language ('und')
-        u16(0),               // pre_defined
-    )
-
     private fun buildHdlr(handlerType: String, name: String): ByteArray = fullBox(
         "hdlr", 0, 0,
         u32(0),               // pre_defined
@@ -190,7 +238,7 @@ object Mp4Builder {
         name.toByteArray(Charsets.UTF_8) + byteArrayOf(0),
     )
 
-    private fun buildMinimalStbl(format: String): ByteArray = box(
+    private fun buildMinimalStbl(): ByteArray = box(
         "stbl",
         box("stsd", fullBoxBody(0, 0, u32(0))),       // 0 entries
         box("stts", fullBoxBody(0, 0, u32(0))),
@@ -205,6 +253,7 @@ object Mp4Builder {
         offsetMode: OffsetMode,
         sampleAbsOffsets: LongArray,
         sampleSizes: IntArray,
+        layout: Layout,
     ): ByteArray {
         val n = chapters.size
 
@@ -249,16 +298,22 @@ object Mp4Builder {
             fullBoxBody(0, 0, u32(1), box("text", ByteArray(8) /* reserved */ + u32(0))),
         )
 
-        return box("stbl", textStsd, stts, stsc, stsz, chunkOffsetBox)
+        return box(
+            "stbl",
+            textStsd,
+            layout.textStts ?: stts,
+            layout.textStsc ?: stsc,
+            layout.textStsz ?: stsz,
+            chunkOffsetBox,
+        )
     }
 
     private fun buildUdta(
         title: String?, author: String?, narrator: String?, album: String?,
         cover: Pair<ByteArray, Int>?,
         metaStyle: MetaStyle,
-        includeChpl: Boolean,
-        chapters: List<ChapterSpec>,
-        durationMs: Long,
+        chpl: ByteArray?,
+        extraTags: ByteArray,
     ): ByteArray {
         val udtaChildren = ArrayList<ByteArray>()
 
@@ -269,7 +324,7 @@ object Mp4Builder {
         narrator?.let { ilstChildren.add(textTag("©wrt", it)) }
         cover?.let { (bytes, type) -> ilstChildren.add(coverTag(bytes, type)) }
 
-        val ilst = box("ilst", *ilstChildren.toTypedArray())
+        val ilst = box("ilst", *ilstChildren.toTypedArray(), extraTags)
         val hdlr = buildHdlr("mdir", "")
         val meta = when (metaStyle) {
             MetaStyle.ISO -> fullBox("meta", 0, 0, hdlr, ilst)
@@ -277,31 +332,36 @@ object Mp4Builder {
         }
         udtaChildren.add(meta)
 
-        if (includeChpl) udtaChildren.add(buildChpl(chapters, durationMs))
+        chpl?.let { udtaChildren.add(it) }
 
         return box("udta", *udtaChildren.toTypedArray())
     }
 
-    private fun textTag(name: String, value: String): ByteArray =
+    fun textTag(name: String, value: String): ByteArray =
         box(name, box("data", u32(1) /* UTF-8 */ + u32(0) /* locale */ + value.toByteArray(Charsets.UTF_8)))
 
     private fun coverTag(bytes: ByteArray, typeIndicator: Int): ByteArray =
         box("covr", box("data", u32(typeIndicator.toLong()) + u32(0) + bytes))
 
-    /**
-     * Nero `chpl` box. Matches the layout the parser expects: version 1, 3 flag bytes,
-     * a 4-byte reserved field, then a *single byte* chapter count, then entries of
-     * `[u64 start(100ns)][u8 titleLen][title]`. Capped at 255 by the format.
-     */
-    private fun buildChpl(chapters: List<ChapterSpec>, @Suppress("UNUSED_PARAMETER") durationMs: Long): ByteArray {
-        val count = minOf(chapters.size, 255)
+    /** iTunes freeform (`----`) tag: `mean` + `name` + `data`. */
+    fun freeformTag(name: String, value: String): ByteArray = box(
+        "----",
+        fullBox("mean", 0, 0, "com.apple.iTunes".toByteArray(Charsets.UTF_8)),
+        fullBox("name", 0, 0, name.toByteArray(Charsets.UTF_8)),
+        box("data", u32(1) + u32(0) + value.toByteArray(Charsets.UTF_8)),
+    )
+
+    /** Nero `chpl` box; entries are `[u64 start(100ns)][u8 titleLen][title]`. */
+    private fun buildChpl(chapters: List<ChapterSpec>, layout: ChplLayout): ByteArray {
+        val count = if (layout == ChplLayout.V1_INT_COUNT) chapters.size else minOf(chapters.size, 255)
+        val header = when (layout) {
+            ChplLayout.V1_BYTE_COUNT -> fullBoxBody(1, 0, u32(0), byteArrayOf(count.toByte()))
+            ChplLayout.V1_INT_COUNT -> fullBoxBody(1, 0, byteArrayOf(0), u32(count))
+            ChplLayout.V0_BYTE_COUNT -> fullBoxBody(0, 0, byteArrayOf(count.toByte()))
+        }
         val body = ByteArrayOutputStream()
-        body.write(byteArrayOf(1)) // version
-        body.write(byteArrayOf(0, 0, 0)) // flags
-        body.write(u32(0)) // reserved (present because version != 0)
-        body.write(count) // single-byte count
-        for (i in 0 until count) {
-            val ch = chapters[i]
+        body.write(header)
+        for (ch in chapters.take(count)) {
             body.write(u64(ch.startMs * 10_000L)) // ms -> 100ns units
             val t = ch.title.toByteArray(Charsets.UTF_8)
             val len = minOf(t.size, 255)
@@ -310,6 +370,10 @@ object Mp4Builder {
         }
         return box("chpl", body.toByteArray())
     }
+
+    /** Full box holding a u32 entry count followed by rows of u32 values, e.g. `stts` or `stsc`. */
+    fun u32Table(type: String, vararg rows: List<Long>): ByteArray =
+        fullBox(type, 0, 0, u32(rows.size), concat(rows.flatMap { row -> row.map { u32(it) } }))
 
     // ---- byte helpers ----
 
@@ -320,27 +384,27 @@ object Mp4Builder {
     private fun fullBoxBody(version: Int, flags: Int, vararg body: ByteArray): ByteArray =
         concat(listOf(byteArrayOf(version.toByte(), (flags shr 16).toByte(), (flags shr 8).toByte(), flags.toByte())) + body.toList())
 
-    private fun fullBox(type: String, version: Int, flags: Int, vararg body: ByteArray): ByteArray =
+    fun fullBox(type: String, version: Int, flags: Int, vararg body: ByteArray): ByteArray =
         box(type, fullBoxBody(version, flags, *body))
 
-    private fun box(type: String, vararg body: ByteArray): ByteArray {
+    fun box(type: String, vararg body: ByteArray): ByteArray {
         val payload = concat(body.toList())
         return concat(listOf(u32((8 + payload.size).toLong()), fourcc(type), payload))
     }
 
-    private fun fourcc(s: String): ByteArray {
+    fun fourcc(s: String): ByteArray {
         require(s.length == 4) { "FourCC must be 4 chars: '$s'" }
         return ByteArray(4) { s[it].code.toByte() }
     }
 
-    private fun u16(v: Int): ByteArray = byteArrayOf((v ushr 8).toByte(), v.toByte())
+    fun u16(v: Int): ByteArray = byteArrayOf((v ushr 8).toByte(), v.toByte())
 
-    private fun u32(v: Long): ByteArray =
+    fun u32(v: Long): ByteArray =
         byteArrayOf((v ushr 24).toByte(), (v ushr 16).toByte(), (v ushr 8).toByte(), v.toByte())
 
-    private fun u32(v: Int): ByteArray = u32(v.toLong())
+    fun u32(v: Int): ByteArray = u32(v.toLong())
 
-    private fun u64(v: Long): ByteArray = ByteArray(8) { ((v ushr (8 * (7 - it))) and 0xFF).toByte() }
+    fun u64(v: Long): ByteArray = ByteArray(8) { ((v ushr (8 * (7 - it))) and 0xFF).toByte() }
 
     private fun concat(parts: List<ByteArray>): ByteArray {
         val total = parts.sumOf { it.size }

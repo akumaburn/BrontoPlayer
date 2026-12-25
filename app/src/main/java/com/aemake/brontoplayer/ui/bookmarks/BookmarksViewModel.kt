@@ -18,6 +18,7 @@ import kotlinx.coroutines.launch
 data class BookmarksUiState(
     val book: BookEntity? = null,
     val bookmarks: List<BookmarkEntity> = emptyList(),
+    val isLoading: Boolean = true,
 )
 
 class BookmarksViewModel(
@@ -30,12 +31,12 @@ class BookmarksViewModel(
         library.observeBook(bookId),
         library.observeBookmarks(bookId),
     ) { book, bookmarks ->
-        BookmarksUiState(book, bookmarks)
+        BookmarksUiState(book, bookmarks, isLoading = false)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), BookmarksUiState())
 
     fun jumpTo(bookmark: BookmarkEntity) {
         val book = state.value.book ?: return
-        connection.seekInBook(book, bookmark.positionMs, play = true)
+        connection.playBookAt(book, bookmark.positionMs)
     }
 
     fun delete(bookmark: BookmarkEntity) {

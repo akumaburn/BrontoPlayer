@@ -19,6 +19,8 @@ billing = "9.1.0"
 # ActivityResult lint check. We don't use Fragments directly.
 fragment = "1.8.9"
 junit = "4.13.2"
+androidxTestCore = "1.7.0"
+robolectric = "4.18.1"
 
 [libraries]
 androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "coreKtx" }
@@ -46,6 +48,10 @@ billing = { module = "com.android.billingclient:billing", version.ref = "billing
 androidx-fragment = { module = "androidx.fragment:fragment", version.ref = "fragment" }
 coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "coroutines" }
 junit = { module = "junit:junit", version.ref = "junit" }
+androidx-test-core = { module = "androidx.test:core", version.ref = "androidxTestCore" }
+coroutines-test = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-test", version.ref = "coroutines" }
+media3-test-utils-robolectric = { module = "androidx.media3:media3-test-utils-robolectric", version.ref = "media3" }
+robolectric = { module = "org.robolectric:robolectric", version.ref = "robolectric" }
 
 [plugins]
 # AGP 9 provides built-in Kotlin, so no org.jetbrains.kotlin.android plugin is applied.

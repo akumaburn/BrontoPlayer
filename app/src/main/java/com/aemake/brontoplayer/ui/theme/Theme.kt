@@ -31,11 +31,22 @@ private val LightColors: ColorScheme = lightColorScheme(
     onSurface = md_light_onSurface,
     surfaceVariant = md_light_surfaceVariant,
     onSurfaceVariant = md_light_onSurfaceVariant,
+    surfaceDim = md_light_surfaceDim,
+    surfaceBright = md_light_surfaceBright,
+    surfaceContainerLowest = md_light_surfaceContainerLowest,
+    surfaceContainerLow = md_light_surfaceContainerLow,
     surfaceContainer = md_light_surfaceContainer,
+    surfaceContainerHigh = md_light_surfaceContainerHigh,
+    surfaceContainerHighest = md_light_surfaceContainerHighest,
     outline = md_light_outline,
     outlineVariant = md_light_outlineVariant,
     error = md_light_error,
     onError = md_light_onError,
+    errorContainer = md_light_errorContainer,
+    onErrorContainer = md_light_onErrorContainer,
+    inverseSurface = md_light_inverseSurface,
+    inverseOnSurface = md_light_inverseOnSurface,
+    inversePrimary = md_light_inversePrimary,
 )
 
 private val DarkColors: ColorScheme = darkColorScheme(
@@ -57,12 +68,31 @@ private val DarkColors: ColorScheme = darkColorScheme(
     onSurface = md_dark_onSurface,
     surfaceVariant = md_dark_surfaceVariant,
     onSurfaceVariant = md_dark_onSurfaceVariant,
+    surfaceDim = md_dark_surfaceDim,
+    surfaceBright = md_dark_surfaceBright,
+    surfaceContainerLowest = md_dark_surfaceContainerLowest,
+    surfaceContainerLow = md_dark_surfaceContainerLow,
     surfaceContainer = md_dark_surfaceContainer,
+    surfaceContainerHigh = md_dark_surfaceContainerHigh,
+    surfaceContainerHighest = md_dark_surfaceContainerHighest,
     outline = md_dark_outline,
     outlineVariant = md_dark_outlineVariant,
     error = md_dark_error,
     onError = md_dark_onError,
+    errorContainer = md_dark_errorContainer,
+    onErrorContainer = md_dark_onErrorContainer,
+    inverseSurface = md_dark_inverseSurface,
+    inverseOnSurface = md_dark_inverseOnSurface,
+    inversePrimary = md_dark_inversePrimary,
 )
+
+/** Whether [themeMode] resolves to the dark scheme; SYSTEM follows the device setting. */
+@Composable
+fun isDarkTheme(themeMode: ThemeMode): Boolean = when (themeMode) {
+    ThemeMode.DARK -> true
+    ThemeMode.LIGHT -> false
+    ThemeMode.SYSTEM -> isSystemInDarkTheme()
+}
 
 @Composable
 fun BrontoTheme(
@@ -70,11 +100,7 @@ fun BrontoTheme(
     dynamicColor: Boolean = true,
     content: @Composable () -> Unit,
 ) {
-    val dark = when (themeMode) {
-        ThemeMode.DARK -> true
-        ThemeMode.LIGHT -> false
-        ThemeMode.SYSTEM -> isSystemInDarkTheme()
-    }
+    val dark = isDarkTheme(themeMode)
     val context = LocalContext.current
     val colorScheme = when {
         dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->

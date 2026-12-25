@@ -22,13 +22,28 @@ data class BookEntity(
     val chapterCount: Int,
     val positionMs: Long = 0L,
     val currentChapterIndex: Int = 0,
-    val speed: Float = 1f,
+    /** Speed chosen for this book, or [SPEED_UNSET] to follow the default speed setting. */
+    val speed: Float = SPEED_UNSET,
     val addedAt: Long,
     val lastPlayedAt: Long = 0L,
     val finished: Boolean = false,
 ) {
     val progress: Float
-        get() = if (durationMs <= 0L) 0f else (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+        get() = when {
+            finished -> 1f
+            durationMs <= 0L -> 0f
+            else -> (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+        }
+
+    /** Where playback starts when no explicit target is given. Finished books start over. */
+    val resumePositionMs: Long
+        get() = if (finished || (durationMs > 0L && positionMs >= durationMs)) 0L else positionMs.coerceAtLeast(0L)
+
+    fun speedOr(defaultSpeed: Float): Float = if (speed > 0f) speed else defaultSpeed
+
+    companion object {
+        const val SPEED_UNSET = 0f
+    }
 }
 
 @Entity(

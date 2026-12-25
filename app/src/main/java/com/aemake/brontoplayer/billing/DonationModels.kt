@@ -15,30 +15,25 @@ import com.aemake.brontoplayer.R
 enum class DonationTier(
     val productId: String,
     val fallbackPrice: String,
-    @StringRes val descriptionRes: Int,
+    @param:StringRes val descriptionRes: Int,
 ) {
     SMALL("donate_small", "$5", R.string.donate_tier_small),
     MEDIUM("donate_medium", "$15", R.string.donate_tier_medium),
     LARGE("donate_large", "$30", R.string.donate_tier_large),
 }
 
-/** Display model for a donation button: the tier, the price to show, and whether Play can sell it. */
+/** Display model for a donation button: the tier and the price to show. */
 data class DonationProductUi(
     val tier: DonationTier,
     val priceLabel: String,
-    val available: Boolean,
 )
 
-/** Immutable snapshot of the donation/billing state surfaced to the About screen. */
+/** Immutable snapshot of the donation products surfaced to the About screen. */
 data class DonationState(
-    val connected: Boolean = false,
     val products: List<DonationProductUi> = DonationTier.entries.map {
-        DonationProductUi(tier = it, priceLabel = it.fallbackPrice, available = false)
+        DonationProductUi(tier = it, priceLabel = it.fallbackPrice)
     },
-) {
-    /** True once Play has confirmed at least one purchasable tier. */
-    val anyAvailable: Boolean get() = products.any { it.available }
-}
+)
 
 /** One-shot outcomes of a donation attempt, surfaced to the user as a snackbar. */
 sealed interface DonationEvent {

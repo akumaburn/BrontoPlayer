@@ -41,7 +41,8 @@ abstract class BrontoDatabase : RoomDatabase() {
                         db.execSQL("PRAGMA synchronous = FULL")
                     }
                 })
-                .fallbackToDestructiveMigration(dropAllTables = true)
+                // No destructive fallback: this database is the only copy of the user's progress and
+                // bookmarks, so a schema change must ship with a Migration.
                 .build()
                 .also { instance = it }
         }

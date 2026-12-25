@@ -2,89 +2,240 @@ package com.aemake.brontoplayer.billing
 
 import android.app.Activity
 import android.content.Context
+import android.util.Log
+import androidx.annotation.MainThread
 import com.android.billingclient.api.BillingClient
 import com.android.billingclient.api.BillingClientStateListener
 import com.android.billingclient.api.BillingFlowParams
 import com.android.billingclient.api.BillingResult
-import com.android.billingclient.api.ConsumeParams
 import com.android.billingclient.api.PendingPurchasesParams
 import com.android.billingclient.api.ProductDetails
 import com.android.billingclient.api.Purchase
 import com.android.billingclient.api.PurchasesUpdatedListener
-import com.android.billingclient.api.QueryProductDetailsParams
-import com.android.billingclient.api.QueryPurchasesParams
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Thin wrapper around the Google Play Billing client for the optional donation tips.
  *
  * Design notes:
  * - The three tiers are **consumable** one-time products. A completed purchase grants nothing; it is
- *   consumed immediately so the user can tip again, and so a tip never gets "stuck" as owned.
- * - Billing client callbacks are delivered on the main thread, so the [StateFlow]/[SharedFlow]
- *   mutations here are main-thread only — no extra synchronization is needed.
- * - Connection is reference counted via [start]/[stop] (tied to the About screen's lifecycle) so the
- *   service binding isn't held while that screen is gone. [enableAutoServiceReconnection] handles
- *   transient disconnects transparently while connected.
+ *   consumed immediately so the user can tip again. Play refunds tips left unconsumed for three
+ *   days, so [reconcileOutstanding] also picks up tips that completed while nobody was listening.
+ * - All mutable state is confined to the main thread. The billing client answers most calls on its
+ *   own worker threads, so every answer is handed back to [scope] before any state is touched.
+ * - The connection is reference counted. The About screen holds it between [start] and [stop], an
+ *   open purchase dialog holds it until its result arrives, and each piece of work holds it until
+ *   Play has answered. It closes when the last hold is released.
  * - Everything degrades gracefully: on a build that can't reach Play billing (e.g. sideloaded, or
  *   before the products are configured in the Play Console) the buttons keep their fallback prices
  *   and a tap surfaces [DonationEvent.Unavailable] instead of crashing.
  */
 class BillingManager(context: Context) {
 
+    /** A billing client and the outcome of its setup, which completes with false if it is unusable. */
+    private class Connection(val client: BillingClient) {
+        val setup = CompletableDeferred<Boolean>()
+    }
+
     private val appContext = context.applicationContext
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private val _state = MutableStateFlow(DonationState())
     val state: StateFlow<DonationState> = _state.asStateFlow()
 
-    // Replay 0, small buffer: one-shot, surfaced as a snackbar. tryEmit never suspends/drops here.
-    private val _events = MutableSharedFlow<DonationEvent>(extraBufferCapacity = 8)
-    val events: SharedFlow<DonationEvent> = _events.asSharedFlow()
-
-    /** Resolved Play product details, keyed by product id — needed to launch the purchase flow. */
-    private val productDetailsById = mutableMapOf<String, ProductDetails>()
+    private val _events = Channel<DonationEvent>(Channel.CONFLATED)
 
     /**
-     * Purchase tokens we've already thanked the user for. A tip can be consumed via two paths (the
-     * live [PurchasesUpdatedListener] callback and [consumeOutstanding] on the next connect); this
-     * guarantees exactly one "thank you" per tip. Main-thread only, like every other field here.
+     * One-shot outcomes for a single collector. The latest one is kept until it is collected, so a
+     * tip consumed while the About screen is closed is still acknowledged when it next opens.
      */
-    private val thankedTokens = mutableSetOf<String>()
+    val events: Flow<DonationEvent> = _events.receiveAsFlow()
 
-    private var billingClient: BillingClient? = null
-    private var refCount = 0
+    private var connection: Connection? = null
+    private var holds = 0
 
+    /** Whether an open purchase dialog currently accounts for one of the [holds]. */
+    private var purchaseFlowHeld = false
+
+    /** The tap being turned into a purchase dialog, if Play still has to be asked for its details. */
+    private var purchaseRequest: Job? = null
+
+    /** Resolved Play product details, keyed by product id — needed to launch the purchase flow. */
+    private var productDetailsById: Map<String, ProductDetails> = emptyMap()
+
+    /**
+     * Tokens of tips that are consumed or being consumed. The same tip can be reported by both the
+     * purchase listener and a purchase query; this gives it one consume call and one thank-you.
+     */
+    private var settledTokens: Set<String> = emptySet()
+
+    /**
+     * The single place purchase outcomes are mapped to events. Play reports every launch here,
+     * including launches that fail before a dialog is shown.
+     */
     private val purchasesListener = PurchasesUpdatedListener { result, purchases ->
-        when (result.responseCode) {
-            BillingClient.BillingResponseCode.OK ->
-                purchases?.forEach(::handlePurchase)
-            BillingClient.BillingResponseCode.ITEM_ALREADY_OWNED ->
-                // A previous consumable wasn't consumed yet; recover by consuming outstanding ones.
-                consumeOutstanding()
-            BillingClient.BillingResponseCode.USER_CANCELED ->
-                Unit // Silent — the user simply backed out.
-            else ->
-                _events.tryEmit(DonationEvent.Unavailable)
+        scope.launch {
+            try {
+                onPurchaseResult(result, purchases.orEmpty())
+            } finally {
+                releasePurchaseFlow()
+            }
         }
     }
 
-    /** Opens (or reuses) the billing connection. Safe to call repeatedly; reference counted. */
+    /** Holds the connection open and refreshes prices. Pair every call with one [stop]. */
+    @MainThread
     fun start() {
-        refCount++
-        val existing = billingClient
-        if (existing != null) {
-            if (existing.isReady) {
-                queryProducts()
-                consumeOutstanding()
+        holds++
+        scope.launch { withConnection { refreshProducts(it) } }
+        reconcileOutstanding()
+    }
+
+    /** Releases the hold taken by [start] and drops a tap that has not reached Play's dialog yet. */
+    @MainThread
+    fun stop() {
+        purchaseRequest?.cancel()
+        purchaseRequest = null
+        release()
+    }
+
+    /**
+     * Consumes tips that completed outside a live purchase, such as a pending payment that has since
+     * cleared or a tip whose consume call failed. Cheap enough to call on every foreground; when
+     * Play is unavailable it only logs, and the tips are picked up by a later call.
+     */
+    @MainThread
+    fun reconcileOutstanding() {
+        scope.launch { withConnection { consumeOutstanding(it) } }
+    }
+
+    /**
+     * Opens the Play purchase dialog for [tier], first connecting and resolving its product details
+     * if needed. Reports [DonationEvent.Unavailable] if Play can't be asked to sell it.
+     */
+    @MainThread
+    fun purchase(activity: Activity, tier: DonationTier) {
+        purchaseRequest?.cancel()
+        purchaseRequest = scope.launch {
+            val requested = withConnection { client ->
+                val details = productDetailsById[tier.productId]
+                    ?: refreshProducts(client)?.get(tier.productId)
+                if (details != null) launchPurchaseFlow(client, activity, details)
+                details != null
             }
-            return
+            if (requested != true) emit(DonationEvent.Unavailable)
         }
+    }
+
+    private fun launchPurchaseFlow(client: BillingClient, activity: Activity, details: ProductDetails) {
+        val productParams = BillingFlowParams.ProductDetailsParams.newBuilder()
+            .setProductDetails(details)
+            .build()
+        val flowParams = BillingFlowParams.newBuilder()
+            .setProductDetailsParamsList(listOf(productParams))
+            .build()
+        holdPurchaseFlow()
+        val result = client.launchBillingFlow(activity, flowParams)
+        if (!result.isOk) {
+            // The user-facing outcome comes from purchasesListener, which receives this result too.
+            Log.w(TAG, "Purchase dialog not opened: ${result.responseCode} ${result.debugMessage}")
+        }
+    }
+
+    private suspend fun onPurchaseResult(result: BillingResult, purchases: List<Purchase>) {
+        when (result.responseCode) {
+            BillingClient.BillingResponseCode.OK -> {
+                if (purchases.any { it.isPending }) emit(DonationEvent.Pending)
+                withConnection { consumeCompleted(it, purchases) }
+            }
+            BillingClient.BillingResponseCode.ITEM_ALREADY_OWNED ->
+                recoverOwnedTip()
+            BillingClient.BillingResponseCode.USER_CANCELED ->
+                Unit // Silent — the user simply backed out.
+            else -> {
+                Log.w(TAG, "Purchase failed: ${result.responseCode} ${result.debugMessage}")
+                emit(DonationEvent.Unavailable)
+            }
+        }
+    }
+
+    /**
+     * Clears the earlier tip that is blocking a new one. A tip consumed here is thanked for by
+     * [consume]; otherwise the user is told why the tap had no effect.
+     */
+    private suspend fun recoverOwnedTip() {
+        val remaining = withConnection { consumeOutstanding(it) }
+        when {
+            remaining == null -> emit(DonationEvent.Unavailable)
+            remaining.any { it.isPending } -> emit(DonationEvent.Pending)
+            remaining.isNotEmpty() -> emit(DonationEvent.Unavailable)
+        }
+    }
+
+    /** Consumes every completed tip Play knows of. Returns those left over, or null if unknown. */
+    private suspend fun consumeOutstanding(client: BillingClient): List<Purchase>? =
+        client.queryOutstandingTips()?.let { consumeCompleted(client, it) }
+
+    /** Consumes the completed tips among [purchases] and returns the ones that remain outstanding. */
+    private suspend fun consumeCompleted(client: BillingClient, purchases: List<Purchase>): List<Purchase> =
+        purchases.filterNot { it.isCompleted && consume(client, it.purchaseToken) }
+
+    private suspend fun consume(client: BillingClient, token: String): Boolean {
+        if (token in settledTokens) return true
+        settledTokens = settledTokens + token
+        val consumed = client.consumeTip(token)
+        if (consumed) {
+            emit(DonationEvent.ThankYou)
+        } else {
+            settledTokens = settledTokens - token
+        }
+        return consumed
+    }
+
+    /** Fetches product details and publishes their prices. Returns null if Play didn't answer. */
+    private suspend fun refreshProducts(client: BillingClient): Map<String, ProductDetails>? {
+        val detailsById = client.queryTipDetails() ?: return null
+        productDetailsById = detailsById
+        _state.update { current ->
+            current.copy(products = DonationTier.entries.map { it.toUi(detailsById[it.productId]) })
+        }
+        return detailsById
+    }
+
+    /**
+     * Runs [block] on a connected client, keeping the connection open until it returns. Returns null
+     * without running it if Play can't be reached; the failed client is discarded so that the next
+     * call starts from a fresh one.
+     */
+    private suspend fun <T> withConnection(block: suspend (BillingClient) -> T): T? {
+        holds++
+        try {
+            val current = connection ?: openConnection()
+            val connected = withTimeoutOrNull(SETUP_TIMEOUT_MS) { current.setup.await() } == true
+            if (!connected) {
+                if (connection === current) closeConnection()
+                return null
+            }
+            return block(current.client)
+        } finally {
+            release()
+        }
+    }
+
+    private fun openConnection(): Connection {
         val client = BillingClient.newBuilder(appContext)
             .setListener(purchasesListener)
             .enablePendingPurchases(
@@ -92,128 +243,75 @@ class BillingManager(context: Context) {
             )
             .enableAutoServiceReconnection()
             .build()
-        billingClient = client
-        client.startConnection(object : BillingClientStateListener {
-            override fun onBillingSetupFinished(result: BillingResult) {
-                val ok = result.responseCode == BillingClient.BillingResponseCode.OK
-                _state.update { it.copy(connected = ok) }
-                if (ok) {
-                    queryProducts()
-                    consumeOutstanding()
-                }
+        val opened = Connection(client)
+        connection = opened
+        try {
+            client.startConnection(SetupListener(opened.setup))
+        } catch (e: SecurityException) {
+            Log.w(TAG, "Not allowed to bind to the billing service", e)
+            opened.setup.complete(false)
+        }
+        return opened
+    }
+
+    private fun closeConnection() {
+        val closing = connection ?: return
+        connection = null
+        productDetailsById = emptyMap()
+        closing.setup.complete(false)
+        closing.client.endConnection()
+    }
+
+    private fun release() {
+        holds = (holds - 1).coerceAtLeast(0)
+        if (holds == 0) closeConnection()
+    }
+
+    private fun holdPurchaseFlow() {
+        if (purchaseFlowHeld) return
+        purchaseFlowHeld = true
+        holds++
+    }
+
+    private fun releasePurchaseFlow() {
+        if (!purchaseFlowHeld) return
+        purchaseFlowHeld = false
+        release()
+    }
+
+    private fun emit(event: DonationEvent) {
+        // A conflated channel that is never closed accepts every send.
+        _events.trySend(event)
+    }
+
+    /** Reports the first setup outcome; may be called on any thread. */
+    private class SetupListener(private val setup: CompletableDeferred<Boolean>) : BillingClientStateListener {
+        override fun onBillingSetupFinished(result: BillingResult) {
+            if (!result.isOk) {
+                Log.w(TAG, "Billing setup failed: ${result.responseCode} ${result.debugMessage}")
             }
+            setup.complete(result.isOk)
+        }
 
-            override fun onBillingServiceDisconnected() {
-                _state.update { it.copy(connected = false) }
-                // enableAutoServiceReconnection() retries the connection for us.
-            }
-        })
-    }
-
-    /** Releases the connection once the last [start] caller has [stop]ped. */
-    fun stop() {
-        refCount = (refCount - 1).coerceAtLeast(0)
-        if (refCount == 0) {
-            billingClient?.endConnection()
-            billingClient = null
-            productDetailsById.clear()
-            thankedTokens.clear()
-            _state.update { it.copy(connected = false) }
+        override fun onBillingServiceDisconnected() {
+            // enableAutoServiceReconnection() makes the next API call reconnect.
+            Log.i(TAG, "Billing service disconnected")
         }
     }
 
-    private fun queryProducts() {
-        val client = billingClient ?: return
-        val params = QueryProductDetailsParams.newBuilder()
-            .setProductList(
-                DonationTier.entries.map { tier ->
-                    QueryProductDetailsParams.Product.newBuilder()
-                        .setProductId(tier.productId)
-                        .setProductType(BillingClient.ProductType.INAPP)
-                        .build()
-                },
-            )
-            .build()
-        client.queryProductDetailsAsync(params) { result, queryResult ->
-            if (result.responseCode != BillingClient.BillingResponseCode.OK) return@queryProductDetailsAsync
-            productDetailsById.clear()
-            queryResult.productDetailsList.forEach { productDetailsById[it.productId] = it }
-            _state.update { st ->
-                st.copy(
-                    products = DonationTier.entries.map { tier ->
-                        val pd = productDetailsById[tier.productId]
-                        val price = pd?.oneTimePurchaseOfferDetails?.formattedPrice
-                        DonationProductUi(
-                            tier = tier,
-                            priceLabel = price ?: tier.fallbackPrice,
-                            available = pd != null,
-                        )
-                    },
-                )
-            }
-        }
-    }
-
-    /** Launches the Play purchase dialog for [tier]; reports [DonationEvent.Unavailable] if it can't. */
-    fun purchase(activity: Activity, tier: DonationTier) {
-        val client = billingClient
-        val details = productDetailsById[tier.productId]
-        if (client == null || !client.isReady || details == null) {
-            _events.tryEmit(DonationEvent.Unavailable)
-            return
-        }
-        val productParams = BillingFlowParams.ProductDetailsParams.newBuilder()
-            .setProductDetails(details)
-            .build()
-        val flowParams = BillingFlowParams.newBuilder()
-            .setProductDetailsParamsList(listOf(productParams))
-            .build()
-        val result = client.launchBillingFlow(activity, flowParams)
-        if (result.responseCode != BillingClient.BillingResponseCode.OK) {
-            _events.tryEmit(DonationEvent.Unavailable)
-        }
-    }
-
-    private fun handlePurchase(purchase: Purchase) {
-        when (purchase.purchaseState) {
-            // ThankYou is emitted from consume()'s success callback (see below) so it fires for BOTH
-            // a live purchase and a tip that completed out-of-band and is found by consumeOutstanding.
-            Purchase.PurchaseState.PURCHASED ->
-                consume(purchase)
-            Purchase.PurchaseState.PENDING ->
-                _events.tryEmit(DonationEvent.Pending)
-            else ->
-                Unit
-        }
-    }
-
-    /** Consume any already-owned (but not-yet-consumed) tips so they don't block future ones. */
-    private fun consumeOutstanding() {
-        val client = billingClient ?: return
-        val params = QueryPurchasesParams.newBuilder()
-            .setProductType(BillingClient.ProductType.INAPP)
-            .build()
-        client.queryPurchasesAsync(params) { result, purchases ->
-            if (result.responseCode != BillingClient.BillingResponseCode.OK) return@queryPurchasesAsync
-            purchases
-                .filter { it.purchaseState == Purchase.PurchaseState.PURCHASED }
-                .forEach(::consume)
-        }
-    }
-
-    private fun consume(purchase: Purchase) {
-        val client = billingClient ?: return
-        val params = ConsumeParams.newBuilder()
-            .setPurchaseToken(purchase.purchaseToken)
-            .build()
-        client.consumeAsync(params) { result, _ ->
-            // Donations grant nothing, so there's nothing to unlock — but once the tip is actually
-            // consumed we thank the user (exactly once per token).
-            if (result.responseCode == BillingClient.BillingResponseCode.OK &&
-                thankedTokens.add(purchase.purchaseToken)
-            ) {
-                _events.tryEmit(DonationEvent.ThankYou)
-            }
-        }
+    private companion object {
+        const val TAG = "BillingManager"
+        const val SETUP_TIMEOUT_MS = 15_000L
     }
 }
+
+private val Purchase.isCompleted: Boolean
+    get() = purchaseState == Purchase.PurchaseState.PURCHASED
+
+private val Purchase.isPending: Boolean
+    get() = purchaseState == Purchase.PurchaseState.PENDING
+
+private fun DonationTier.toUi(details: ProductDetails?) = DonationProductUi(
+    tier = this,
+    priceLabel = details?.oneTimePurchaseOfferDetails?.formattedPrice ?: fallbackPrice,
+)

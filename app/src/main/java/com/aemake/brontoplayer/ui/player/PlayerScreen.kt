@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -27,26 +26,18 @@ import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.Bookmarks
-import androidx.compose.material.icons.filled.FastForward
-import androidx.compose.material.icons.filled.FastRewind
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.Pause
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.SkipNext
-import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Speed
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledIconButton
-import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -67,7 +58,13 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -81,6 +78,7 @@ import com.aemake.brontoplayer.ui.components.CoverImage
 import com.aemake.brontoplayer.util.formatDuration
 import com.aemake.brontoplayer.util.formatRemaining
 import com.aemake.brontoplayer.util.formatSpeed
+import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
 
 /** Width breakpoint past which (in landscape) the player switches to a side-by-side layout. */
@@ -88,6 +86,17 @@ private val TWO_PANE_MIN_WIDTH = 600.dp
 
 /** Caps the controls column width so it doesn't stretch across wide screens / tablets. */
 private val CONTENT_MAX_WIDTH = 480.dp
+
+/** Narrowest controls column in which the transport buttons keep their full size. */
+private val CONTROLS_MIN_WIDTH = 300.dp
+
+/** Window height, at normal text size, that leaves room for the cover above the controls. */
+private val FLEXIBLE_COVER_MIN_HEIGHT = 620.dp
+
+private val COMPACT_COVER_SIZE = 160.dp
+
+/** The chapter being scrubbed, fixed for the whole drag even if playback moves on. */
+private data class ScrubRange(val startMs: Long, val lengthMs: Long)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -106,8 +115,9 @@ fun PlayerScreen(
     val bookmarkAddedText = stringResource(R.string.bookmark_added)
 
     // Surface playback failures (e.g. unsupported/corrupt file) instead of failing silently.
-    LaunchedEffect(state.playback.error) {
-        state.playback.error?.let { snackbarHostState.showSnackbar(it) }
+    val error = state.playback.error.takeIf { state.isActive }
+    LaunchedEffect(error) {
+        if (error != null) snackbarHostState.showSnackbar(error, duration = SnackbarDuration.Long)
     }
 
     var showChapters by remember { mutableStateOf(false) }
@@ -116,7 +126,6 @@ fun PlayerScreen(
     var overflowOpen by remember { mutableStateOf(false) }
 
     val book = state.book
-    val currentSpeed = if (state.isActive) state.playback.speed else (book?.speed ?: 1f)
 
     Scaffold(
         topBar = {
@@ -139,11 +148,14 @@ fun PlayerScreen(
                                 onClick = { overflowOpen = false; onOpenBookmarks() },
                             )
                             DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        stringResource(R.string.setting_skip_silence) +
-                                            if (state.playback.skipSilence) "  ✓" else "",
-                                    )
+                                text = { Text(stringResource(R.string.setting_skip_silence)) },
+                                trailingIcon = {
+                                    if (state.settings.skipSilence) {
+                                        Icon(Icons.Filled.Check, contentDescription = null)
+                                    }
+                                },
+                                modifier = Modifier.semantics {
+                                    toggleableState = ToggleableState(state.settings.skipSilence)
                                 },
                                 onClick = { overflowOpen = false; viewModel.toggleSkipSilence() },
                             )
@@ -176,7 +188,6 @@ fun PlayerScreen(
                 book = currentBook,
                 state = state,
                 viewModel = viewModel,
-                currentSpeed = currentSpeed,
                 onShowChapters = { showChapters = true },
                 onShowSpeed = { showSpeed = true },
                 onShowSleep = { showSleep = true },
@@ -196,6 +207,7 @@ fun PlayerScreen(
                 .padding(padding),
         ) {
             val twoPane = maxWidth >= TWO_PANE_MIN_WIDTH && maxWidth > maxHeight
+            val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
             if (twoPane) {
                 // Landscape / wide screens: cover beside the controls.
                 Row(
@@ -215,10 +227,29 @@ fun PlayerScreen(
                     Spacer(Modifier.width(28.dp))
                     controls(
                         Modifier
-                            .weight(1f)
+                            .width((this@BoxWithConstraints.maxWidth / 2).coerceIn(CONTROLS_MIN_WIDTH, CONTENT_MAX_WIDTH))
                             .fillMaxHeight()
-                            .widthIn(max = CONTENT_MAX_WIDTH)
                             .verticalScroll(rememberScrollState()),
+                    )
+                }
+            } else if (maxHeight < FLEXIBLE_COVER_MIN_HEIGHT * fontScale) {
+                // Short windows (split screen, large text): everything scrolls.
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    PlayerCover(
+                        coverPath = currentBook.coverPath,
+                        title = currentBook.title,
+                        modifier = Modifier.padding(top = 12.dp).size(COMPACT_COVER_SIZE),
+                    )
+                    controls(
+                        Modifier
+                            .widthIn(max = CONTENT_MAX_WIDTH)
+                            .fillMaxWidth(),
                     )
                 }
             } else {
@@ -256,15 +287,16 @@ fun PlayerScreen(
     }
     if (showSpeed) {
         SpeedSheet(
-            current = currentSpeed,
+            current = state.speed,
             onSelect = { viewModel.setSpeed(it) },
             onDismiss = { showSpeed = false },
         )
     }
     if (showSleep) {
         SleepTimerSheet(
-            active = state.playback.sleepActive,
-            remainingMs = state.playback.sleepRemainingMs,
+            active = state.playback.sleep.active,
+            endOfChapter = state.playback.sleep.endOfChapter,
+            remainingMs = state.playback.sleep.remainingMs,
             onPick = { durationMs, endOfChapter ->
                 viewModel.setSleepTimer(durationMs, endOfChapter)
                 showSleep = false
@@ -297,7 +329,6 @@ private fun PlayerControls(
     book: BookEntity,
     state: PlayerScreenState,
     viewModel: PlayerViewModel,
-    currentSpeed: Float,
     onShowChapters: () -> Unit,
     onShowSpeed: () -> Unit,
     onShowSleep: () -> Unit,
@@ -306,19 +337,25 @@ private fun PlayerControls(
     modifier: Modifier = Modifier,
 ) {
     val scheme = MaterialTheme.colorScheme
-    var scrubbing by remember { mutableStateOf(false) }
+    var scrubRange by remember { mutableStateOf<ScrubRange?>(null) }
     var scrubFraction by remember { mutableFloatStateOf(0f) }
 
-    // The scrubber is scoped to the CURRENT CHAPTER, not the whole book.
+    // The scrubber is scoped to the current chapter, which keeps it precise in long books.
     val chapter = state.currentChapter
-    val chapterStart = chapter?.startMs ?: 0L
-    val chapterEnd = (chapter?.endMs ?: state.durationMs).coerceAtLeast(chapterStart)
-    val chapterLength = (chapterEnd - chapterStart).coerceAtLeast(0L)
-    val positionInChapter = (state.positionMs - chapterStart).coerceIn(0L, chapterLength)
-    val liveFraction = if (chapterLength > 0L) positionInChapter.toFloat() / chapterLength else 0f
-    val sliderFraction = if (scrubbing) scrubFraction else liveFraction
-    val shownInChapter = if (scrubbing) (scrubFraction * chapterLength).toLong() else positionInChapter
-    val isPlaying = state.isActive && state.playback.isPlaying
+    val liveStart = chapter?.startMs ?: 0L
+    val liveEnd = (chapter?.endMs ?: state.durationMs).coerceAtLeast(liveStart)
+    val range = scrubRange ?: ScrubRange(liveStart, liveEnd - liveStart)
+    val positionInChapter = if (scrubRange != null) {
+        (scrubFraction * range.lengthMs).toLong()
+    } else {
+        (state.positionMs - range.startMs).coerceIn(0L, range.lengthMs)
+    }
+    val sliderFraction = when {
+        scrubRange != null -> scrubFraction
+        range.lengthMs > 0L -> positionInChapter.toFloat() / range.lengthMs
+        else -> 0f
+    }
+    val showPause = state.isActive && state.playback.showPause
     val isBuffering = state.isActive && state.playback.isBuffering
 
     Column(modifier = modifier, horizontalAlignment = Alignment.CenterHorizontally) {
@@ -337,6 +374,17 @@ private fun PlayerControls(
             Text(
                 text = it,
                 style = MaterialTheme.typography.titleMedium,
+                color = scheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                maxLines = 1,
+                modifier = Modifier.fillMaxWidth().basicMarquee(),
+            )
+        }
+
+        book.narrator?.takeIf { it != book.author }?.let {
+            Text(
+                text = stringResource(R.string.narrated_by, it),
+                style = MaterialTheme.typography.bodyMedium,
                 color = scheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
                 maxLines = 1,
@@ -369,7 +417,11 @@ private fun PlayerControls(
                     )
                     if (state.chapters.isNotEmpty()) {
                         Text(
-                            text = "Chapter ${state.currentChapterIndex + 1} of ${state.chapters.size}",
+                            text = stringResource(
+                                R.string.chapter_position,
+                                state.currentChapterIndex + 1,
+                                state.chapters.size,
+                            ),
                             style = MaterialTheme.typography.labelMedium,
                             color = scheme.onSecondaryContainer.copy(alpha = 0.75f),
                         )
@@ -380,80 +432,63 @@ private fun PlayerControls(
 
         Spacer(Modifier.height(22.dp))
         // Per-chapter scrubber: position & remaining time are within the current chapter.
+        val scrubberLabel = stringResource(R.string.chapter_scrubber)
+        // In whole percents, so screen readers aren't told about every passing second.
+        val spokenPosition = stringResource(
+            R.string.chapter_scrubber_state,
+            formatDuration((sliderFraction * 100).roundToInt() * range.lengthMs / 100),
+            formatDuration(range.lengthMs),
+        )
         Slider(
+            modifier = Modifier.semantics {
+                contentDescription = scrubberLabel
+                stateDescription = spokenPosition
+            },
             value = sliderFraction,
-            onValueChange = { scrubbing = true; scrubFraction = it },
+            onValueChange = {
+                if (scrubRange == null) scrubRange = range
+                scrubFraction = it
+            },
             onValueChangeFinished = {
-                viewModel.seekTo(chapterStart + (scrubFraction * chapterLength).toLong())
-                scrubbing = false
+                scrubRange?.let { viewModel.seekTo(it.startMs + (scrubFraction * it.lengthMs).toLong()) }
+                scrubRange = null
             },
         )
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(
-                formatDuration(shownInChapter),
+                formatDuration(positionInChapter),
                 style = MaterialTheme.typography.labelMedium,
                 color = scheme.onSurfaceVariant,
             )
+            if (state.chapters.size > 1) {
+                // Position in the whole book, following the thumb while scrubbing.
+                val bookPosition = if (scrubRange != null) range.startMs + positionInChapter else state.positionMs
+                Text(
+                    stringResource(R.string.of_duration, formatDuration(bookPosition), formatDuration(state.durationMs)),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = scheme.onSurfaceVariant,
+                )
+            }
             Text(
-                "-" + formatDuration(chapterLength - shownInChapter),
+                "-" + formatDuration(range.lengthMs - positionInChapter),
                 style = MaterialTheme.typography.labelMedium,
                 color = scheme.onSurfaceVariant,
             )
         }
 
         Spacer(Modifier.height(14.dp))
-        // Transport controls
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            IconButton(onClick = viewModel::previousChapter, modifier = Modifier.size(48.dp)) {
-                Icon(
-                    Icons.Filled.SkipPrevious,
-                    contentDescription = stringResource(R.string.previous_chapter),
-                    modifier = Modifier.size(34.dp),
-                )
-            }
-            SeekButton(
-                icon = Icons.Filled.FastRewind,
-                seconds = state.settings.rewindSeconds,
-                contentDescription = stringResource(R.string.rewind),
-                onClick = viewModel::rewind,
-            )
-            FilledIconButton(
-                onClick = viewModel::playPause,
-                modifier = Modifier.size(84.dp),
-                shape = CircleShape,
-            ) {
-                if (isBuffering) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(36.dp),
-                        color = LocalContentColor.current,
-                        strokeWidth = 3.dp,
-                    )
-                } else {
-                    Icon(
-                        imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                        contentDescription = stringResource(if (isPlaying) R.string.pause else R.string.play),
-                        modifier = Modifier.size(44.dp),
-                    )
-                }
-            }
-            SeekButton(
-                icon = Icons.Filled.FastForward,
-                seconds = state.settings.forwardSeconds,
-                contentDescription = stringResource(R.string.fast_forward),
-                onClick = viewModel::fastForward,
-            )
-            IconButton(onClick = viewModel::nextChapter, modifier = Modifier.size(48.dp)) {
-                Icon(
-                    Icons.Filled.SkipNext,
-                    contentDescription = stringResource(R.string.next_chapter),
-                    modifier = Modifier.size(34.dp),
-                )
-            }
-        }
+        TransportControls(
+            showPause = showPause,
+            isBuffering = isBuffering,
+            rewindSeconds = state.settings.rewindSeconds,
+            forwardSeconds = state.settings.forwardSeconds,
+            hasNextChapter = state.hasNextChapter,
+            onPlayPause = viewModel::playPause,
+            onRewind = viewModel::rewind,
+            onFastForward = viewModel::fastForward,
+            onPreviousChapter = viewModel::previousChapter,
+            onNextChapter = viewModel::nextChapter,
+        )
 
         Spacer(Modifier.height(24.dp))
         // Secondary actions grouped in a soft surface
@@ -468,15 +503,15 @@ private fun PlayerControls(
             ) {
                 LabeledAction(
                     icon = Icons.Filled.Speed,
-                    label = formatSpeed(currentSpeed),
+                    label = formatSpeed(state.speed),
                     contentDescription = stringResource(R.string.playback_speed),
                     onClick = onShowSpeed,
                 )
                 LabeledAction(
                     icon = Icons.Filled.Bedtime,
-                    label = if (state.playback.sleepActive) {
-                        if (state.playback.sleepEndOfChapter) stringResource(R.string.sleep_end_of_chapter)
-                        else formatRemaining(state.playback.sleepRemainingMs)
+                    label = if (state.playback.sleep.active) {
+                        if (state.playback.sleep.endOfChapter) stringResource(R.string.sleep_end_of_chapter)
+                        else formatRemaining(state.playback.sleep.remainingMs)
                     } else {
                         stringResource(R.string.sleep_timer)
                     },
@@ -498,26 +533,6 @@ private fun PlayerControls(
             }
         }
         Spacer(Modifier.height(16.dp))
-    }
-}
-
-@Composable
-private fun SeekButton(
-    icon: ImageVector,
-    seconds: Int,
-    contentDescription: String,
-    onClick: () -> Unit,
-) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        FilledTonalIconButton(onClick = onClick, modifier = Modifier.size(58.dp)) {
-            Icon(icon, contentDescription = contentDescription, modifier = Modifier.size(28.dp))
-        }
-        Spacer(Modifier.height(2.dp))
-        Text(
-            "${seconds}s",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
     }
 }
 

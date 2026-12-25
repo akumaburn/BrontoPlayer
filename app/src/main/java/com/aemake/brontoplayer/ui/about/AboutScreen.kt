@@ -1,8 +1,6 @@
 package com.aemake.brontoplayer.ui.about
 
-import android.app.Activity
-import android.content.Context
-import android.content.ContextWrapper
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -14,7 +12,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -37,19 +34,24 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.colorResource
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -57,8 +59,11 @@ import com.aemake.brontoplayer.BuildConfig
 import com.aemake.brontoplayer.R
 import com.aemake.brontoplayer.billing.DonationEvent
 import com.aemake.brontoplayer.billing.DonationProductUi
-import androidx.compose.runtime.LaunchedEffect
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+
+/** Narrowest price column; short prices such as "$5" and "$30" share it. */
+private val MinPriceColumnWidth = 72.dp
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -67,7 +72,7 @@ fun AboutScreen(
     viewModel: AboutViewModel = viewModel(factory = AboutViewModel.factory()),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
-    val context = LocalContext.current
+    val activity = LocalActivity.current
     val uriHandler = LocalUriHandler.current
     val scope = rememberCoroutineScope()
     val websiteUrl = stringResource(R.string.about_website_url)
@@ -78,16 +83,20 @@ fun AboutScreen(
     val thanksMessage = stringResource(R.string.donate_thanks)
     val pendingMessage = stringResource(R.string.donate_pending)
     val unavailableMessage = stringResource(R.string.donate_unavailable)
-    LaunchedEffect(Unit) {
-        viewModel.events.collect { event ->
+    // Tied to composition rather than the activity lifecycle: Play's purchase dialog can stop the
+    // activity, and the billing connection has to outlast it to receive the result.
+    DisposableEffect(viewModel) {
+        viewModel.onScreenEntered()
+        onDispose { viewModel.onScreenLeft() }
+    }
+    LaunchedEffect(viewModel) {
+        viewModel.events.collectLatest { event ->
             val message = when (event) {
                 DonationEvent.ThankYou -> thanksMessage
                 DonationEvent.Pending -> pendingMessage
                 DonationEvent.Unavailable -> unavailableMessage
             }
-            // Replace any visible snackbar so rapid taps don't queue identical messages.
-            snackbarHostState.currentSnackbarData?.dismiss()
-            snackbarHostState.showSnackbar(message)
+            snackbarHostState.replaceSnackbar(message)
         }
     }
 
@@ -97,7 +106,7 @@ fun AboutScreen(
         try {
             uriHandler.openUri(url)
         } catch (_: IllegalArgumentException) {
-            scope.launch { snackbarHostState.showSnackbar(websiteFailed) }
+            scope.launch { snackbarHostState.replaceSnackbar(websiteFailed) }
         }
     }
 
@@ -134,7 +143,7 @@ fun AboutScreen(
                 DonateSection(
                     products = state.products,
                     onDonate = { product ->
-                        context.findActivity()?.let { viewModel.donate(it, product.tier) }
+                        activity?.let { viewModel.donate(it, product.tier) }
                     },
                 )
             }
@@ -245,9 +254,16 @@ private fun DonateSection(
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
     Spacer(Modifier.height(16.dp))
+    val priceStyle = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)
+    val priceColumnWidth = rememberPriceColumnWidth(products, priceStyle)
     Column(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
         products.forEach { product ->
-            DonateRow(product = product, onClick = { onDonate(product) })
+            DonateRow(
+                product = product,
+                priceStyle = priceStyle,
+                priceColumnWidth = priceColumnWidth,
+                onClick = { onDonate(product) },
+            )
         }
     }
     Spacer(Modifier.height(12.dp))
@@ -260,8 +276,26 @@ private fun DonateSection(
     )
 }
 
+/** Width that fits the widest price, shared by every row so their descriptions line up. */
 @Composable
-private fun DonateRow(product: DonationProductUi, onClick: () -> Unit) {
+private fun rememberPriceColumnWidth(products: List<DonationProductUi>, style: TextStyle): Dp {
+    val textMeasurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    return remember(products, style, textMeasurer, density) {
+        val widestPx = products.maxOfOrNull {
+            textMeasurer.measure(text = it.priceLabel, style = style, softWrap = false, maxLines = 1).size.width
+        } ?: 0
+        with(density) { widestPx.toDp() }.coerceAtLeast(MinPriceColumnWidth)
+    }
+}
+
+@Composable
+private fun DonateRow(
+    product: DonationProductUi,
+    priceStyle: TextStyle,
+    priceColumnWidth: Dp,
+    onClick: () -> Unit,
+) {
     Surface(
         onClick = onClick,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -272,15 +306,13 @@ private fun DonateRow(product: DonationProductUi, onClick: () -> Unit) {
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
         ) {
-            // Fixed-width price column so every description starts at the same x (they line up
-            // regardless of whether the price is "$5", "$30", or a longer localized amount).
             Text(
                 text = product.priceLabel,
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold,
+                style = priceStyle,
                 color = MaterialTheme.colorScheme.primary,
                 maxLines = 1,
-                modifier = Modifier.width(72.dp),
+                softWrap = false,
+                modifier = Modifier.widthIn(min = priceColumnWidth),
             )
             Spacer(Modifier.size(16.dp))
             Text(
@@ -305,12 +337,8 @@ private fun DonateRow(product: DonationProductUi, onClick: () -> Unit) {
     }
 }
 
-/** Walk the context wrapper chain to the hosting [Activity] (needed to launch the billing flow). */
-private fun Context.findActivity(): Activity? {
-    var ctx: Context = this
-    while (ctx is ContextWrapper) {
-        if (ctx is Activity) return ctx
-        ctx = ctx.baseContext
-    }
-    return null
+/** Shows [message] in place of any visible snackbar, so repeated taps don't queue up messages. */
+private suspend fun SnackbarHostState.replaceSnackbar(message: String) {
+    currentSnackbarData?.dismiss()
+    showSnackbar(message)
 }

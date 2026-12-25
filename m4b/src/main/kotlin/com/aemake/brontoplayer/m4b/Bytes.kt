@@ -1,5 +1,7 @@
 package com.aemake.brontoplayer.m4b
 
+import java.nio.charset.Charset
+
 /**
  * Big-endian (network byte order) primitive readers over a [ByteArray]. MP4/ISO-BMFF
  * stores all multi-byte integers big-endian. All reads return unsigned values widened
@@ -33,3 +35,7 @@ internal fun ByteArray.fourCc(o: Int): String {
     for (i in 0 until 4) c[i] = u8(o + i).toChar()
     return String(c)
 }
+
+/** Decodes text, removing the NUL characters some encoders embed and surrounding whitespace. */
+internal fun ByteArray.decode(offset: Int, length: Int, charset: Charset): String =
+    String(this, offset, length, charset).replace("\u0000", "").trim()

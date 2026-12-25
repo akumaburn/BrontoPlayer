@@ -31,6 +31,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -53,7 +54,7 @@ fun BookmarksScreen(
     ),
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
-    var editing by remember { mutableStateOf<BookmarkEntity?>(null) }
+    var editingId by rememberSaveable { mutableStateOf<Long?>(null) }
 
     Scaffold(
         topBar = {
@@ -68,6 +69,7 @@ fun BookmarksScreen(
         },
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.TopCenter) {
+            if (state.isLoading) return@Box
             if (state.bookmarks.isEmpty()) {
                 EmptyBookmarks(Modifier.fillMaxSize())
             } else {
@@ -76,7 +78,7 @@ fun BookmarksScreen(
                         BookmarkRow(
                             bookmark = bookmark,
                             onJump = { viewModel.jumpTo(bookmark); onBack() },
-                            onEdit = { editing = bookmark },
+                            onEdit = { editingId = bookmark.id },
                             onDelete = { viewModel.delete(bookmark) },
                         )
                     }
@@ -85,11 +87,11 @@ fun BookmarksScreen(
         }
     }
 
-    editing?.let { bookmark ->
+    state.bookmarks.find { it.id == editingId }?.let { bookmark ->
         EditNoteDialog(
             initial = bookmark.note.orEmpty(),
-            onSave = { note -> viewModel.updateNote(bookmark, note.ifBlank { null }); editing = null },
-            onDismiss = { editing = null },
+            onSave = { note -> viewModel.updateNote(bookmark, note.ifBlank { null }); editingId = null },
+            onDismiss = { editingId = null },
         )
     }
 }
@@ -139,7 +141,7 @@ private fun EditNoteDialog(
     onSave: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var text by remember { mutableStateOf(initial) }
+    var text by rememberSaveable { mutableStateOf(initial) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.edit_note)) },

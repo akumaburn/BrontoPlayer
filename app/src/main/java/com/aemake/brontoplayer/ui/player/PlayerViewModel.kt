@@ -10,6 +10,7 @@ import com.aemake.brontoplayer.data.prefs.AppSettings
 import com.aemake.brontoplayer.data.prefs.SettingsRepository
 import com.aemake.brontoplayer.data.repository.LibraryRepository
 import com.aemake.brontoplayer.di.ServiceLocator
+import com.aemake.brontoplayer.playback.ChapterNavigator
 import com.aemake.brontoplayer.playback.PlaybackConnection
 import com.aemake.brontoplayer.playback.PlayerUiState
 import kotlinx.coroutines.flow.SharingStarted
@@ -27,8 +28,10 @@ data class PlayerScreenState(
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val currentChapterIndex: Int = 0,
+    val speed: Float = 1f,
 ) {
     val currentChapter: ChapterEntity? get() = chapters.getOrNull(currentChapterIndex)
+    val hasNextChapter: Boolean get() = currentChapterIndex < chapters.lastIndex
 }
 
 class PlayerViewModel(
@@ -45,9 +48,9 @@ class PlayerViewModel(
         settingsRepo.settings,
     ) { book, chapters, playback, settings ->
         val isActive = playback.bookId == bookId
-        val position = if (isActive) playback.positionMs else (book?.positionMs ?: 0L)
-        val duration = book?.durationMs?.takeIf { it > 0 } ?: playback.durationMs
-        val chapterIndex = chapters.indexOfLast { position >= it.startMs }.coerceAtLeast(0)
+        val position = if (isActive) playback.positionMs else (book?.resumePositionMs ?: 0L)
+        val duration = book?.durationMs?.takeIf { it > 0 } ?: if (isActive) playback.durationMs else 0L
+        val chapterIndex = ChapterNavigator.indexAt(chapters, position)
         PlayerScreenState(
             book = book,
             chapters = chapters,
@@ -57,10 +60,9 @@ class PlayerViewModel(
             positionMs = position,
             durationMs = duration,
             currentChapterIndex = chapterIndex,
+            speed = if (isActive) playback.speed else book?.speedOr(settings.defaultSpeed) ?: settings.defaultSpeed,
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), PlayerScreenState())
-
-    private val book: BookEntity? get() = state.value.book
 
     fun playPause() {
         val s = state.value
@@ -68,56 +70,52 @@ class PlayerViewModel(
         if (s.isActive) connection.togglePlayPause() else connection.playBook(b)
     }
 
-    // True only when THIS book is the loaded item and is playing — so a position adjustment on a
-    // not-yet-loaded book doesn't auto-start it (or interrupt a different book that's playing).
-    private fun keepPlaying(s: PlayerScreenState) = s.isActive && s.playback.isPlaying
+    fun rewind() = moveBy(-state.value.settings.rewindSeconds * 1000L)
 
-    fun rewind() = withBook { b ->
+    fun fastForward() = moveBy(state.value.settings.forwardSeconds * 1000L)
+
+    fun nextChapter() {
         val s = state.value
-        connection.seekInBook(b, s.positionMs - s.settings.rewindSeconds * 1000L, play = keepPlaying(s))
+        ChapterNavigator.nextStart(s.chapters, s.positionMs)?.let(::seekTo)
     }
 
-    fun fastForward() = withBook { b ->
+    fun previousChapter() {
         val s = state.value
-        connection.seekInBook(b, s.positionMs + s.settings.forwardSeconds * 1000L, play = keepPlaying(s))
+        ChapterNavigator.previousStart(s.chapters, s.positionMs)?.let(::seekTo)
     }
 
-    fun seekTo(positionMs: Long) = withBook { b ->
-        connection.seekInBook(b, positionMs, play = keepPlaying(state.value))
-    }
-
-    fun nextChapter() = withBook { b ->
-        val s = state.value
-        val next = s.chapters.getOrNull(s.currentChapterIndex + 1) ?: return@withBook
-        connection.seekInBook(b, next.startMs, play = keepPlaying(s))
-    }
-
-    fun previousChapter() = withBook { b ->
-        val s = state.value
-        val current = s.currentChapter ?: return@withBook
-        // If we're more than 3s into the chapter, restart it; otherwise go to the previous one.
-        val target = if (s.positionMs - current.startMs > 3_000L) {
-            current.startMs
+    /**
+     * Moves the player when this book is loaded. Otherwise only the book's resume point changes, so
+     * browsing one book never disturbs another that is playing.
+     */
+    fun seekTo(positionMs: Long) {
+        if (state.value.isActive) {
+            connection.seekTo(bookId, positionMs)
         } else {
-            s.chapters.getOrNull(s.currentChapterIndex - 1)?.startMs ?: current.startMs
+            viewModelScope.launch { library.moveResumePoint(bookId, positionMs) }
         }
-        connection.seekInBook(b, target, play = keepPlaying(s))
     }
 
-    fun jumpToChapter(chapter: ChapterEntity) = withBook { b ->
-        // Tapping a chapter jumps there and starts playing (loads the book at that position if
-        // it isn't loaded yet).
-        connection.seekInBook(b, chapter.startMs, play = true)
+    private fun moveBy(deltaMs: Long) {
+        if (state.value.isActive) {
+            connection.seekBy(bookId, deltaMs)
+        } else {
+            viewModelScope.launch { library.shiftResumePoint(bookId, deltaMs) }
+        }
     }
 
-    fun setSpeed(speed: Float) = withBook { b ->
-        connection.setSpeed(speed)
-        viewModelScope.launch { library.setSpeed(b.id, speed) }
+    /** Jumps to [chapter] and starts playing, loading the book if necessary. */
+    fun jumpToChapter(chapter: ChapterEntity) {
+        state.value.book?.let { connection.playBookAt(it, chapter.startMs) }
+    }
+
+    fun setSpeed(speed: Float) {
+        connection.setSpeed(bookId, speed)
+        viewModelScope.launch { library.setSpeed(bookId, speed) }
     }
 
     fun toggleSkipSilence() {
-        val enabled = !state.value.playback.skipSilence
-        connection.setSkipSilence(enabled)
+        val enabled = !state.value.settings.skipSilence
         viewModelScope.launch { settingsRepo.setSkipSilence(enabled) }
     }
 
@@ -138,10 +136,6 @@ class PlayerViewModel(
                 note = note,
             )
         }
-    }
-
-    private inline fun withBook(action: (BookEntity) -> Unit) {
-        book?.let(action)
     }
 
     companion object {

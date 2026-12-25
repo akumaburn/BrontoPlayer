@@ -4,23 +4,32 @@ import android.content.ComponentName
 import android.content.Context
 import android.net.Uri
 import android.os.Bundle
+import android.util.Log
+import androidx.annotation.OptIn
 import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.common.util.Util
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionToken
+import com.aemake.brontoplayer.R
 import com.aemake.brontoplayer.data.db.BookEntity
+import com.aemake.brontoplayer.data.prefs.AppSettings
+import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -30,19 +39,14 @@ import java.io.File
 data class PlayerUiState(
     val isConnected: Boolean = false,
     val bookId: String? = null,
-    val isPlaying: Boolean = false,
+    /** Whether the play/pause control pauses. Unlike "audio is playing", also true while buffering. */
+    val showPause: Boolean = false,
     val isBuffering: Boolean = false,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
-    val bufferedPositionMs: Long = 0L,
     val speed: Float = 1f,
-    val skipSilence: Boolean = false,
-    val sleepActive: Boolean = false,
-    val sleepRemainingMs: Long = 0L,
-    val sleepEndOfChapter: Boolean = false,
-    val title: String? = null,
-    val author: String? = null,
-    /** Non-null when the current item failed to play; surfaced to the user. */
+    val sleep: SleepState = SleepState(),
+    /** Non-null when the loaded book failed to play; surfaced to the user. */
     val error: String? = null,
 )
 
@@ -50,86 +54,137 @@ data class PlayerUiState(
  * Client-side bridge to [PlaybackService]. Holds a [MediaController], mirrors its state into
  * a [StateFlow], and exposes intent-style methods used by the ViewModels. Connect/release are
  * tied to the host Activity lifecycle so the service isn't kept bound while the UI is gone.
+ * While the host is started, a lost connection is re-established.
  */
-class PlaybackConnection(context: Context) {
+@OptIn(UnstableApi::class)
+class PlaybackConnection(context: Context, private val settings: Flow<AppSettings>) {
 
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
+    private var started = false
     private var controller: MediaController? = null
-    private var future: com.google.common.util.concurrent.ListenableFuture<MediaController>? = null
+    private var future: ListenableFuture<MediaController>? = null
+    private var failedAttempts = 0
     private var positionJob: Job? = null
+    private var reconnectJob: Job? = null
     private val pending = ArrayDeque<(MediaController) -> Unit>()
 
     private val _state = MutableStateFlow(PlayerUiState())
     val state: StateFlow<PlayerUiState> = _state.asStateFlow()
 
     fun connect() {
-        if (future != null) return
-        val token = SessionToken(appContext, ComponentName(appContext, PlaybackService::class.java))
-        val f = MediaController.Builder(appContext, token)
-            .setListener(controllerListener)
-            .buildAsync()
-        future = f
-        f.addListener({
-            val c = runCatching { f.get() }.getOrNull() ?: return@addListener
-            controller = c
-            c.addListener(playerListener)
-            _state.update { it.copy(isConnected = true) }
-            syncFromController()
-            startPolling()
-            while (pending.isNotEmpty()) pending.removeFirst().invoke(c)
-        }, ContextCompat.getMainExecutor(appContext))
+        started = true
+        failedAttempts = 0
+        openConnection()
     }
 
     fun release() {
-        positionJob?.cancel()
-        positionJob = null
-        controller?.removeListener(playerListener)
-        future?.let { MediaController.releaseFuture(it) }
-        future = null
-        controller = null
+        started = false
         pending.clear()
-        _state.update { it.copy(isConnected = false) }
+        closeConnection()
+    }
+
+    private fun openConnection() {
+        if (future != null) return
+        val token = SessionToken(appContext, ComponentName(appContext, PlaybackService::class.java))
+        val attempt = MediaController.Builder(appContext, token)
+            .setListener(controllerListener)
+            .buildAsync()
+        future = attempt
+        attempt.addListener({ onConnectionResult(attempt) }, ContextCompat.getMainExecutor(appContext))
+    }
+
+    private fun onConnectionResult(attempt: ListenableFuture<MediaController>) {
+        if (attempt !== future) return // Released or replaced in the meantime.
+        val connected = try {
+            attempt.get()
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not connect to the playback service", e)
+            closeConnection()
+            scheduleReconnect()
+            return
+        }
+        failedAttempts = 0
+        controller = connected
+        connected.addListener(playerListener)
+        // Extras present at connection time are not announced through onExtrasChanged.
+        applyExtras(connected.sessionExtras)
+        syncFromController()
+        if (connected.isPlaying) startPolling()
+        while (pending.isNotEmpty()) pending.removeFirst().invoke(connected)
+    }
+
+    private fun closeConnection() {
+        positionJob?.cancel()
+        reconnectJob?.cancel()
+        val previous = future
+        controller?.removeListener(playerListener)
+        // Cleared first: releasing notifies onDisconnected, which must not see a live connection.
+        controller = null
+        future = null
+        previous?.let(MediaController::releaseFuture)
+        _state.update { it.copy(isConnected = false, showPause = false, isBuffering = false) }
+    }
+
+    private fun scheduleReconnect() {
+        if (!started) return
+        if (failedAttempts >= MAX_RECONNECT_ATTEMPTS) {
+            pending.clear()
+            return
+        }
+        failedAttempts++
+        reconnectJob = scope.launch {
+            delay(RECONNECT_DELAY_MS * failedAttempts)
+            openConnection()
+        }
     }
 
     private fun withController(action: (MediaController) -> Unit) {
         val c = controller
-        if (c != null) action(c) else pending.addLast(action)
+        if (c != null) {
+            action(c)
+            return
+        }
+        pending.addLast(action)
+        // A user action is worth another try after automatic attempts have given up.
+        if (started && future == null && reconnectJob?.isActive != true) {
+            failedAttempts = 0
+            openConnection()
+        }
+    }
+
+    private fun withLoadedBook(bookId: String, action: (MediaController) -> Unit) = withController { c ->
+        if (c.currentMediaItem?.mediaId == bookId) action(c)
     }
 
     // ----- Commands -----
 
-    /** Loads [book] (resuming at its saved position) and starts playing. */
-    fun playBook(book: BookEntity) = withController { c -> loadInto(c, book, play = true) }
+    /** Plays [book] from where the listener left off. */
+    fun playBook(book: BookEntity) = play(book, startPositionMs = null)
 
-    /**
-     * Seeks to [positionMs] within [book]. If [book] is not the controller's current item it is
-     * loaded *directly at* [positionMs]. Loading at the target avoids a separate seekTo that can be
-     * dropped while a large file is still being prepared — which made the first chapter tap on a
-     * freshly imported book appear to do nothing (it had to be tapped twice).
-     */
-    fun seekInBook(book: BookEntity, positionMs: Long, play: Boolean) = withController { c ->
-        val target = positionMs.coerceAtLeast(0L)
-        if (c.currentMediaItem?.mediaId == book.id) {
-            c.seekTo(target)
-            if (play && !c.isPlaying) c.play()
-            refreshPosition()
-        } else {
-            loadInto(c, book, play = play, startPositionMs = target)
+    /** Plays [book] from exactly [positionMs]. */
+    fun playBookAt(book: BookEntity, positionMs: Long) = play(book, positionMs.coerceAtLeast(0L))
+
+    private fun play(book: BookEntity, startPositionMs: Long?) {
+        scope.launch {
+            val speed = book.speedOr(settings.first().defaultSpeed)
+            withController { c ->
+                if (c.currentMediaItem?.mediaId == book.id) {
+                    startPositionMs?.let(c::seekTo)
+                } else {
+                    // Loading at the target position avoids a separate seek, which can be dropped
+                    // while a large file is still being prepared.
+                    c.setMediaItem(mediaItemFor(book), startPositionMs ?: book.resumePositionMs)
+                    c.setPlaybackSpeed(speed)
+                }
+                Util.handlePlayButtonAction(c)
+                refreshPosition()
+            }
         }
     }
 
-    private fun loadInto(
-        c: MediaController,
-        book: BookEntity,
-        play: Boolean,
-        startPositionMs: Long = book.positionMs,
-    ) {
-        if (c.currentMediaItem?.mediaId == book.id) {
-            if (play) c.play()
-            return
-        }
+    private fun mediaItemFor(book: BookEntity): MediaItem {
         val metadata = MediaMetadata.Builder()
             .setTitle(book.title)
             .setArtist(book.author ?: book.narrator)
@@ -139,42 +194,35 @@ class PlaybackConnection(context: Context) {
             .setMediaType(MediaMetadata.MEDIA_TYPE_AUDIO_BOOK)
             .apply { book.coverPath?.let { setArtworkUri(Uri.fromFile(File(it))) } }
             .build()
-        val item = MediaItem.Builder()
+        return MediaItem.Builder()
             .setMediaId(book.id)
             .setUri(book.id)
             .setMediaMetadata(metadata)
             .build()
-        val start = startPositionMs.coerceIn(0L, if (book.durationMs > 0) book.durationMs else Long.MAX_VALUE)
-        c.setMediaItem(item, start)
-        c.setPlaybackSpeed(if (book.speed > 0f) book.speed else 1f)
-        c.prepare()
-        if (play) c.play()
     }
 
-    fun togglePlayPause() = withController { c ->
-        if (c.isPlaying) c.pause() else c.play()
-    }
+    fun togglePlayPause() = withController { c -> Util.handlePlayPauseButtonAction(c) }
 
-    fun play() = withController { it.play() }
-    fun pause() = withController { it.pause() }
-
-    fun seekTo(positionMs: Long) = withController { c ->
+    /** Moves within [bookId] if it is the loaded book; other books are left alone. */
+    fun seekTo(bookId: String, positionMs: Long) = withLoadedBook(bookId) { c ->
         c.seekTo(positionMs.coerceAtLeast(0L))
         refreshPosition()
     }
 
-    fun seekBy(deltaMs: Long) = withController { c ->
-        val target = (c.currentPosition + deltaMs).coerceIn(0L, c.duration.takeIf { it > 0 } ?: Long.MAX_VALUE)
-        c.seekTo(target)
+    fun seekBy(bookId: String, deltaMs: Long) = withLoadedBook(bookId) { c ->
+        val end = c.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
+        c.seekTo((c.currentPosition + deltaMs).coerceIn(0L, end))
         refreshPosition()
     }
 
-    fun setSpeed(speed: Float) = withController { it.setPlaybackSpeed(speed) }
+    fun setSpeed(bookId: String, speed: Float) = withLoadedBook(bookId) { it.setPlaybackSpeed(speed) }
 
-    fun setSkipSilence(enabled: Boolean) = sendCustom(
-        PlaybackCommands.SET_SKIP_SILENCE,
-        Bundle().apply { putBoolean(PlaybackCommands.ARG_SKIP_SILENCE, enabled) },
-    )
+    /** Stops playback and clears the player if [bookId] is loaded. */
+    fun unload(bookId: String) = withLoadedBook(bookId) { c ->
+        c.pause()
+        c.stop()
+        c.clearMediaItems()
+    }
 
     fun setSleepTimer(durationMs: Long, endOfChapter: Boolean) = sendCustom(
         PlaybackCommands.SET_SLEEP_TIMER,
@@ -202,37 +250,38 @@ class PlaybackConnection(context: Context) {
     }
 
     private val controllerListener = object : MediaController.Listener {
-        override fun onExtrasChanged(controller: MediaController, extras: Bundle) {
-            _state.update {
-                it.copy(
-                    skipSilence = extras.getBoolean(PlaybackCommands.EXTRA_SKIP_SILENCE, it.skipSilence),
-                    sleepActive = extras.getBoolean(PlaybackCommands.EXTRA_SLEEP_ACTIVE, it.sleepActive),
-                    sleepRemainingMs = extras.getLong(PlaybackCommands.EXTRA_SLEEP_REMAINING_MS, it.sleepRemainingMs),
-                    sleepEndOfChapter = extras.getBoolean(PlaybackCommands.EXTRA_SLEEP_END_OF_CHAPTER, it.sleepEndOfChapter),
-                )
-            }
-        }
+        override fun onExtrasChanged(controller: MediaController, extras: Bundle) = applyExtras(extras)
 
         override fun onDisconnected(controller: MediaController) {
-            _state.update { it.copy(isConnected = false, isPlaying = false) }
+            if (controller !== this@PlaybackConnection.controller) return
+            closeConnection()
+            scheduleReconnect()
+        }
+    }
+
+    private fun applyExtras(extras: Bundle) {
+        _state.update {
+            it.copy(
+                sleep = SleepState(
+                    active = extras.getBoolean(PlaybackCommands.EXTRA_SLEEP_ACTIVE),
+                    remainingMs = extras.getLong(PlaybackCommands.EXTRA_SLEEP_REMAINING_MS),
+                    endOfChapter = extras.getBoolean(PlaybackCommands.EXTRA_SLEEP_END_OF_CHAPTER),
+                ),
+            )
         }
     }
 
     private fun syncFromController() {
         val c = controller ?: return
-        val meta = c.mediaMetadata
         _state.update {
             it.copy(
                 isConnected = true,
                 bookId = c.currentMediaItem?.mediaId,
-                isPlaying = c.isPlaying,
-                isBuffering = c.playbackState == Player.STATE_BUFFERING,
+                showPause = !Util.shouldShowPlayButton(c),
+                isBuffering = c.playWhenReady && c.playbackState == Player.STATE_BUFFERING,
                 positionMs = c.currentPosition.coerceAtLeast(0L),
-                durationMs = c.duration.takeIf { d -> d > 0L } ?: it.durationMs,
-                bufferedPositionMs = c.bufferedPosition.coerceAtLeast(0L),
+                durationMs = c.duration.coerceAtLeast(0L),
                 speed = c.playbackParameters.speed,
-                title = meta.title?.toString() ?: it.title,
-                author = meta.artist?.toString() ?: it.author,
                 error = c.playerError?.let(::friendlyPlaybackError),
             )
         }
@@ -241,12 +290,12 @@ class PlaybackConnection(context: Context) {
     private fun friendlyPlaybackError(e: PlaybackException): String = when (e.errorCode) {
         PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND,
         PlaybackException.ERROR_CODE_IO_NO_PERMISSION ->
-            "Can't access this file anymore. Remove it and add it again."
+            appContext.getString(R.string.playback_error_no_access)
         PlaybackException.ERROR_CODE_DECODING_FAILED,
         PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
         PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ->
-            "This audio format isn't supported on your device."
-        else -> "Couldn't play this audiobook (${e.errorCodeName})."
+            appContext.getString(R.string.playback_error_unsupported)
+        else -> appContext.getString(R.string.playback_error_generic, e.errorCodeName)
     }
 
     private fun refreshPosition() {
@@ -258,18 +307,16 @@ class PlaybackConnection(context: Context) {
         positionJob?.cancel()
         positionJob = scope.launch {
             while (isActive) {
-                val c = controller ?: break
-                if (c.isPlaying) {
-                    _state.update {
-                        it.copy(
-                            positionMs = c.currentPosition.coerceAtLeast(0L),
-                            bufferedPositionMs = c.bufferedPosition.coerceAtLeast(0L),
-                            durationMs = c.duration.takeIf { d -> d > 0L } ?: it.durationMs,
-                        )
-                    }
-                }
-                delay(500L)
+                refreshPosition()
+                delay(POSITION_POLL_MS)
             }
         }
+    }
+
+    private companion object {
+        const val TAG = "PlaybackConnection"
+        const val POSITION_POLL_MS = 500L
+        const val RECONNECT_DELAY_MS = 500L
+        const val MAX_RECONNECT_ATTEMPTS = 5
     }
 }

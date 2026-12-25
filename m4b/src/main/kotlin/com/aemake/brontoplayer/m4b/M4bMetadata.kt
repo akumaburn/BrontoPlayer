@@ -3,14 +3,13 @@ package com.aemake.brontoplayer.m4b
 /**
  * Where the chapter list was sourced from.
  *
- * [TEXT_TRACK] is the QuickTime/MP4 chapter *text track* referenced by the audio
- * track's `tref`/`chap`. Its sample counts are 32-bit, so it can represent an
- * effectively unlimited number of chapters (audiobooks with thousands of chapters
- * work correctly).
+ * [TEXT_TRACK] is a QuickTime/MP4 chapter *text track*, normally the one referenced by the
+ * audio track's `tref`/`chap`. Its sample counts are 32-bit, so it can represent audiobooks
+ * with thousands of chapters.
  *
- * [NERO_CHPL] is the Nero `chpl` box. Its on-disk format encodes the chapter count
- * in a **single byte**, so it can never describe more than 255 chapters. It is used
- * only as a fallback when no chapter text track is present.
+ * [NERO_CHPL] is the Nero `chpl` box, used when no referenced chapter text track is usable.
+ * Common writers such as ffmpeg give it a single-byte chapter count and stop at 255 chapters;
+ * the mp4v2 layout has a 32-bit count.
  */
 enum class ChapterSource { TEXT_TRACK, NERO_CHPL, NONE }
 
@@ -42,6 +41,7 @@ data class M4bMetadata(
     val author: String?,
     val narrator: String?,
     val album: String?,
+    /** 0 when the file does not reveal its duration. */
     val durationMs: Long,
     val chapters: List<M4bChapter>,
     val coverArt: M4bCoverArt?,

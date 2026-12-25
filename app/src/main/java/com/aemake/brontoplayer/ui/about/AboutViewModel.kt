@@ -9,27 +9,24 @@ import com.aemake.brontoplayer.billing.DonationEvent
 import com.aemake.brontoplayer.billing.DonationState
 import com.aemake.brontoplayer.billing.DonationTier
 import com.aemake.brontoplayer.di.ServiceLocator
-import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 
 /**
- * Holds the About screen's donation state. Opens the billing connection for as long as the screen
- * is alive (via [BillingManager.start]/[BillingManager.stop]) and forwards purchase requests.
+ * Exposes the donation state to the About screen and forwards purchase requests. This view model is
+ * scoped to the activity and outlives the screen, so the screen itself brackets its time in
+ * composition with [onScreenEntered] and [onScreenLeft] to hold and release the billing connection.
  */
 class AboutViewModel(private val billing: BillingManager) : ViewModel() {
 
     val state: StateFlow<DonationState> = billing.state
-    val events: SharedFlow<DonationEvent> = billing.events
+    val events: Flow<DonationEvent> = billing.events
 
-    init {
-        billing.start()
-    }
+    fun onScreenEntered() = billing.start()
+
+    fun onScreenLeft() = billing.stop()
 
     fun donate(activity: Activity, tier: DonationTier) = billing.purchase(activity, tier)
-
-    override fun onCleared() {
-        billing.stop()
-    }
 
     companion object {
         fun factory() = viewModelFactory {

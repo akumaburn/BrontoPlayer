@@ -20,6 +20,8 @@ object ServiceLocator {
 
     val libraryRepository: LibraryRepository by lazy { LibraryRepository(appContext) }
     val settingsRepository: SettingsRepository by lazy { SettingsRepository(appContext) }
-    val playbackConnection: PlaybackConnection by lazy { PlaybackConnection(appContext) }
+    val playbackConnection: PlaybackConnection by lazy {
+        PlaybackConnection(appContext, settingsRepository.settings)
+    }
     val billingManager: BillingManager by lazy { BillingManager(appContext) }
 }
